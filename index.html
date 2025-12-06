@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Drag Meter GPS Real</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap');
+
+        body {
+            background-color: #000;
+            color: #e0e0e0;
+            font-family: 'Orbitron', sans-serif;
+            margin: 0; padding: 0;
+            height: 100vh; overflow: hidden;
+            display: flex; flex-direction: column;
+        }
+
+        /* Layout Mobile Verticale per default */
+        .container {
+            display: flex; flex-direction: column; height: 100%; padding: 10px; box-sizing: border-box; gap: 10px;
+        }
+
+        /* Pannello Strumenti */
+        .instrument-panel {
+            flex: 1; background: #111; border-radius: 15px; border: 1px solid #333;
+            padding: 15px; display: flex; flex-direction: column; justify-content: space-between;
+        }
+
+        /* Pannello Grafici (più piccolo su mobile) */
+        .charts-panel {
+            flex: 1; background: #0e0e0e; border-radius: 15px; border: 1px solid #333;
+            display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 5px; padding: 5px;
+        }
+
+        /* Orientamento Orizzontale (Landscape) */
+        @media (orientation: landscape) {
+            .container { flex-direction: row; }
+            .charts-panel { flex: 2; }
+        }
+
+        /* Elementi UI */
+        .top-bar { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #333; padding-bottom: 5px; margin-bottom: 10px; }
+        .status-dot { width: 10px; height: 10px; border-radius: 50%; background: #333; display: inline-block; margin-right: 5px;}
+        .status-dot.active { background: #00ff00; box-shadow: 0 0 5px #00ff00; }
+        .gps-info { font-size: 0.7rem; color: #666; }
+
+        .speed-box { text-align: center; flex-grow: 1; display: flex; flex-direction: column; justify-content: center; }
+        .speed-val { font-size: 5rem; font-weight: 700; color: #fff; line-height: 0.9; }
+        .unit { font-size: 1rem; color: #00ffcc; margin-top: 5px; }
+
+        .timer-box { 
+            background: #080808; border: 1px solid #333; border-radius: 8px; padding: 10px; text-align: center; 
+            margin-bottom: 10px;
+        }
+        .timer-val { font-size: 2.5rem; color: #555; }
+        .timer-val.ready { color: #ffcc00; } /* Giallo: Pronti */
+        .timer-val.running { color: #ff3333; } /* Rosso: Via */
+        .timer-val.success { color: #00ffcc; } /* Verde: Finito */
+
+        .g-force { font-size: 1.2rem; color: #aaa; text-align: center; margin-bottom: 5px; }
+        
+        .btn-start {
+            background: #00ffcc; border: none; padding: 15px; width: 100%; border-radius: 8px;
+            font-family: 'Orbitron'; font-weight: bold; font-size: 1rem; color: #000; text-transform: uppercase;
+        }
+        .btn-reset { background: #333; color: #fff; margin-top: 5px; }
+
+        /* Charts styling */
+        .chart-wrap { position: relative; width: 100%; height: 100%; min-height: 0; background: #000; border-radius: 5px; }
+        canvas { width: 100% !important; height: 100% !important; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <div class="instrument-panel">
+        <div class="top-bar">
+            <div><span class="status-dot" id="gpsStatus"></span> <span id="gpsText">No GPS</span></div>
+            <div class="gps-info" id="accStatus">No Motion</div>
+        </div>
+
+        <div class="g-force" id="gVal">0.00 G</div>
+
+        <div class="speed-box">
+            <div class="speed-val" id="speed">0</div>
+            <div class="unit">KM/H</div>
+        </div>
+
+        <div class="timer-box">
+            <div style="font-size:0.7rem; color:#666">0-100 TIMER</div>
+            <div class="timer-val" id="timer">0.00s</div>
+        </div>
+
+        <!-- Su iOS serve un click per attivare i sensori -->
+        <button id="enableSensorsBtn" class="btn-start" onclick="enableSensors()">ATTIVA SENSORI & ARMA</button>
+        <button id="resetBtn" class="btn-start btn-reset" onclick="resetSystem()" style="display:none">RESET</button>
+    </div>
+
+    <div class="charts-panel">
+        <div class="chart-wrap"><canvas id="cSpeed"></canvas></div>
+        <div class="chart-wrap"><canvas id="cG"></canvas></div>
+        <div class="chart-wrap"><canvas id="cDist"></canvas></div>
+        <div class="chart-wrap"><canvas id="cScatter"></canvas></div>
+    </div>
+</div>
+
+<script>
+    // --- VARIABILI ---
+    let speedKmh = 0;
+    let gForce = 0;
+    let isArmed = false;   // Utente ha premuto start, aspettiamo movimento
+    let isRunning = false; // Cronometro partito
+    let startTime = 0;
+    let maxG = 0;
+    let totalDist = 0;
+    let timerInterval;
+    
+    // Arrays per grafici
+    let logTime=[], logSpeed=[], logG=[], logDist=[];
+    
+    // Riferimenti DOM
+    const elSpeed = document.getElementById('speed');
+    const elTimer = document.getElementById('timer');
+    const elG = document.getElementById('gVal');
+    const elBtn = document.getElementById('enableSensorsBtn');
+    const elReset = document.getElementById('resetBtn');
+    const gpsDot = document.getElementById('gpsStatus');
+    const gpsText = document.getElementById('gpsText');
+
+    // Chart.js Setup
+    Chart.defaults.color = '#444'; 
+    Chart.defaults.borderColor = '#222';
+    const chartOpts = { responsive: true, maintainAspectRatio: false, animation: false, plugins: {legend:false}, scales:{x:{display:false}} };
+    
+    let cSpeed = new Chart(document.getElementById('cSpeed'), {type:'line', data:{labels:[], datasets:[{data:[], borderColor:'#00ffcc', borderWidth:2, pointRadius:0}]}, options:chartOpts});
+    let cG = new Chart(document.getElementById('cG'), {type:'line', data:{labels:[], datasets:[{data:[], borderColor:'#ff3333', borderWidth:2, pointRadius:0}]}, options:chartOpts});
+    let cDist = new Chart(document.getElementById('cDist'), {type:'line', data:{labels:[], datasets:[{data:[], borderColor:'#0099ff', borderWidth:2, pointRadius:0}]}, options:chartOpts});
+    let cScatter = new Chart(document.getElementById('cScatter'), {type:'scatter', data:{datasets:[{data:[], backgroundColor:'#ffff00', pointRadius:2}]}, options:{...chartOpts, scales:{x:{display:true}}}});
+
+    // --- LOGICA SENSORI ---
+
+    function enableSensors() {
+        // 1. Richiesta Permessi iOS 13+ DeviceMotion
+        if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+            DeviceMotionEvent.requestPermission()
+                .then(response => {
+                    if (response == 'granted') {
+                        startMotionListener();
+                    } else {
+                        alert("Permesso accelerometro negato");
+                    }
+                })
+                .catch(console.error);
+        } else {
+            // Android o vecchi iOS
+            startMotionListener();
+        }
+
+        // 2. Avvio GPS
+        if ('geolocation' in navigator) {
+            navigator.geolocation.watchPosition(
+                processGPS, 
+                errorGPS, 
+                { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 }
+            );
+            gpsText.innerText = "Searching Sat...";
+        } else {
+            alert("Il tuo browser non supporta il GPS");
+        }
+
+        // Cambio UI
+        elBtn.style.display = 'none';
+        elReset.style.display = 'block';
+        elTimer.innerText = "READY";
+        elTimer.classList.add('ready');
+        isArmed = true;
+    }
+
+    function startMotionListener() {
+        window.addEventListener('devicemotion', (event) => {
+            // Calcolo G-Force (approssimata con acc.y che è l'asse longitudinale del telefono se messo in verticale)
+            // Oppure usiamo la magnitudo vettoriale per non dipendere da come è montato il telefono
+            let accX = event.acceleration.x || 0;
+            let accY = event.acceleration.y || 0;
+            let accZ = event.acceleration.z || 0;
+            
+            // Calcoliamo la forza totale (escludendo gravità se l'API fornisce accelerationIncludingGravity, ma qui usiamo acceleration pura)
+            let totalAcc = Math.sqrt(accX*accX + accY*accY + accZ*accZ);
+            
+            // Convertiamo m/s^2 in G (1G = 9.81 m/s^2)
+            let g = totalAcc / 9.81;
+            
+            // Filtro passa-basso grezzo per ridurre rumore vibrazioni
+            gForce = (gForce * 0.8) + (g * 0.2); 
+            
+            elG.innerText = gForce.toFixed(2) + " G";
+            document.getElementById('accStatus').innerText = "Motion OK";
+        });
+    }
+
+    function processGPS(position) {
+        gpsDot.classList.add('active');
+        gpsText.innerText = "GPS OK";
+
+        // speed è in m/s, convertiamo in km/h. Se è null (fermo), è 0.
+        let rawSpeed = position.coords.speed || 0; 
+        speedKmh = rawSpeed * 3.6;
+        
+        // Filtro per evitare "salti" da fermo
+        if(speedKmh < 2) speedKmh = 0;
+
+        elSpeed.innerText = Math.floor(speedKmh);
+
+        // --- LOGICA DI GARA ---
+        
+        // 1. AUTO START: Se siamo armati, fermi, e superiamo i 2 km/h -> VIA!
+        if (isArmed && !isRunning && speedKmh > 3) {
+            startRun();
+        }
+
+        // 2. STOP: Se stiamo correndo e superiamo i 100 km/h -> STOP!
+        if (isRunning && speedKmh >= 100) {
+            stopRun();
+        }
+    }
+
+    function errorGPS(err) {
+        gpsText.innerText = "GPS Err: " + err.code;
+        gpsDot.classList.remove('active');
+    }
+
+    // --- LOGICA TIMER E GRAFICI ---
+
+    function startRun() {
+        isArmed = false;
+        isRunning = true;
+        startTime = Date.now();
+        maxG = 0;
+        totalDist = 0;
+        
+        elTimer.classList.remove('ready');
+        elTimer.classList.add('running');
+
+        // Avviamo un loop per aggiornare il timer a video e registrare i dati
+        timerInterval = setInterval(() => {
+            let now = Date.now();
+            let elapsed = (now - startTime) / 1000;
+            
+            // Aggiorna timer UI
+            elTimer.innerText = elapsed.toFixed(2) + "s";
+
+            // Calcoli
+            if(gForce > maxG) maxG = gForce;
+            
+            // Distanza (speed m/s * delta time 0.1s)
+            let v_ms = speedKmh / 3.6;
+            totalDist += v_ms * 0.1;
+
+            // Log Dati
+            updateCharts(elapsed.toFixed(1), speedKmh, gForce, totalDist);
+
+        }, 100); // 10Hz log (interpolato tra i dati GPS reali che arrivano a 1Hz)
+    }
+
+    function stopRun() {
+        clearInterval(timerInterval);
+        isRunning = false;
+        let finalTime = (Date.now() - startTime) / 1000;
+        
+        elTimer.innerText = finalTime.toFixed(2) + "s";
+        elTimer.classList.remove('running');
+        elTimer.classList.add('success');
+        
+        elG.style.color = "#00ffcc";
+        elG.innerText = "MAX: " + maxG.toFixed(2) + " G";
+    }
+
+    function updateCharts(t, s, g, d) {
+        cSpeed.data.labels.push(t);
+        cSpeed.data.datasets[0].data.push(s);
+        cSpeed.update('none');
+
+        cG.data.labels.push(t);
+        cG.data.datasets[0].data.push(g);
+        cG.update('none');
+
+        cDist.data.labels.push(t);
+        cDist.data.datasets[0].data.push(d);
+        cDist.update('none');
+
+        cScatter.data.datasets[0].data.push({x: s, y: g});
+        cScatter.update('none');
+    }
+
+    function resetSystem() {
+        clearInterval(timerInterval);
+        isArmed = true;
+        isRunning = false;
+        speedKmh = 0;
+        
+        // Reset UI
+        elTimer.innerText = "READY";
+        elTimer.classList.remove('success', 'running');
+        elTimer.classList.add('ready');
+        elG.style.color = "#aaa";
+        
+        // Reset Charts
+        [cSpeed, cG, cDist].forEach(c => { c.data.labels=[]; c.data.datasets[0].data=[]; c.update(); });
+        cScatter.data.datasets[0].data=[]; cScatter.update();
+    }
+</script>
+</body>
+</html>
